@@ -2,7 +2,7 @@
 
     python3 -m agent.worker "a marketplace for ..."
     python3 -m agent.worker --steer 12      # rework packet 12 around the CEO's saved decisions
-    python3 -m agent.worker --watch         # answer requests made on the web page, unattended
+    python3 -m agent.worker --watch         # serve the web page and answer its requests, unattended
 
 1. Research   Agent37 instance (browses, multi-step). Falls back to OpenAI alone,
               and says so in the saved row, when no instance is configured.
@@ -17,8 +17,11 @@ import argparse
 import json
 import logging
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -191,7 +194,7 @@ def _keep(name: str, text: str) -> None:
 
 
 def real_deps(env: dict[str, str]) -> Deps:
-    clients.require(env, "OPENAI_API_KEY", "SUPABASE_URL", "SUPABASE_ANON_KEY")
+    clients.require(env, "OPENAI_API_KEY", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SECRET_KEY")
     model = env.get("OPENAI_MODEL") or "gpt-5.5"
     instance = env.get("AGENT37_INSTANCE_ID", "")
 
@@ -211,7 +214,8 @@ def real_deps(env: dict[str, str]) -> Deps:
         return packet
 
     def save(row: dict[str, Any]) -> dict[str, Any]:
-        return clients.supabase_insert(env["SUPABASE_URL"], env["SUPABASE_ANON_KEY"], TABLE, row)
+        # Writes use the server-only secret key; the public anon key can only read the table.
+        return clients.supabase_insert(env["SUPABASE_URL"], env["SUPABASE_SECRET_KEY"], TABLE, row)
 
     monid_bin = Path(env.get("MONID_BIN") or ROOT / ".tools" / "node_modules" / ".bin" / "monid")
     node_dir = env.get("NODE_BIN_DIR", "")
@@ -235,10 +239,14 @@ def real_deps(env: dict[str, str]) -> Deps:
 
 
 REQUEST_KIND = "startup-request"
+DECISION_KIND = "startup-decision"
 ERROR_KIND = "startup-error"
 ANSWER_KINDS = (KIND, ERROR_KIND)
-MAX_REQUESTS_PER_WATCH = 20  # the table takes anonymous inserts, so cap what one watch can spend
+MAX_REQUESTS_PER_WATCH = 20  # cap what one watch can spend on paid research
 POLL_SECONDS = 5
+PORT = 8737
+MAX_BODY_BYTES = 16_000
+MAX_ID_CHARS = 100
 
 
 def pending_requests(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -309,6 +317,87 @@ def load_for_steer(env: dict[str, str], packet_id: int) -> tuple[dict[str, Any],
     return found[0], collect_choices(found[0], decisions)
 
 
+def page_row(body: Any) -> dict[str, Any]:
+    """Turn one write from the web page into the row to save, or raise WorkerError.
+
+    The page may only ask for a new packet, ask for a steer, or record a decision; anything
+    else (packets, error rows, OpenMath cards) is written by the worker alone.
+    """
+    spec = body.get("spec") if isinstance(body, dict) else None
+    if not isinstance(spec, dict):
+        raise WorkerError("Expected a JSON object with a spec.")
+    kind, action = spec.get("kind"), spec.get("action")
+
+    def short_text(name: str, limit: int) -> str:
+        value = spec.get(name)
+        if not isinstance(value, str) or not value.strip() or len(value) > limit:
+            raise WorkerError(f"{name} must be non-empty text of at most {limit} characters.")
+        return value.strip()
+
+    def packet_id() -> int:
+        value = spec.get("packet_id")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise WorkerError("packet_id must be a positive integer.")
+        return value
+
+    if kind == REQUEST_KIND and action == "new":
+        return {"title": "request", "spec": {"kind": kind, "action": "new", "idea": short_text("idea", MAX_IDEA_CHARS)}}
+    if kind == REQUEST_KIND and action == "steer":
+        return {"title": "request", "spec": {"kind": kind, "action": "steer", "packet_id": packet_id()}}
+    if kind == DECISION_KIND:
+        return {"title": "decision", "spec": {"kind": kind, "packet_id": packet_id(),
+                                              "decision_id": short_text("decision_id", MAX_ID_CHARS),
+                                              "choice": short_text("choice", MAX_IDEA_CHARS)}}
+    raise WorkerError("The page can only send an idea, a steer request or a decision.")
+
+
+class PageHandler(SimpleHTTPRequestHandler):
+    """Serves web/ and accepts the page's writes at POST /api/rows, saved with the secret key."""
+
+    save: Callable[[dict[str, Any]], dict[str, Any]]
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
+        log.debug("page: " + format, *args)
+
+    def _reply(self, status: int, payload: Any) -> None:
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self) -> None:  # noqa: N802 - stdlib name
+        if self.path != "/api/rows":
+            self._reply(404, {"error": "not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if not 0 < length <= MAX_BODY_BYTES:
+            self._reply(413 if length > MAX_BODY_BYTES else 400, {"error": "bad request size"})
+            return
+        try:
+            row = page_row(json.loads(self.rfile.read(length)))
+        except (json.JSONDecodeError, UnicodeDecodeError, WorkerError) as error:
+            self._reply(400, {"error": str(error)[:300]})
+            return
+        try:
+            saved = self.save(row)
+        except clients.ClientError as error:
+            log.error("could not save the page's %s: %s", row["title"], error)
+            self._reply(502, {"error": "The feed did not accept the row."})
+            return
+        self._reply(201, [saved])
+
+
+def make_page_server(save: Callable[[dict[str, Any]], dict[str, Any]], web: Path, port: int) -> ThreadingHTTPServer:
+    """A local-only server for the page: static files from web/ plus POST /api/rows."""
+    handler = type("BoundPageHandler", (PageHandler,), {"save": staticmethod(save)})
+    return ThreadingHTTPServer(("127.0.0.1", port), partial(handler, directory=str(web)))
+
+
 def write_web_files(env: dict[str, str], row: dict[str, Any], web: Path) -> None:
     """Give the static page its public config and an offline copy of the newest packet."""
     config = {"supabaseUrl": env["SUPABASE_URL"], "anonKey": env["SUPABASE_ANON_KEY"]}
@@ -321,7 +410,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Turn a startup idea into an audited launch packet.")
     parser.add_argument("idea", nargs="?", help="the idea, in the founder's own words")
     parser.add_argument("--steer", type=int, metavar="PACKET_ID", help="rework a saved packet around the CEO's decisions")
-    parser.add_argument("--watch", action="store_true", help="answer requests made on the web page")
+    parser.add_argument("--watch", action="store_true", help="serve the web page and answer its requests")
+    parser.add_argument("--port", type=int, default=PORT, help="port for the page with --watch (default %(default)s)")
     args = parser.parse_args(argv)
     if sum([args.idea is not None, args.steer is not None, args.watch]) != 1:
         parser.error("give exactly one of: an idea, --steer PACKET_ID, --watch")
@@ -329,7 +419,13 @@ def main(argv: list[str] | None = None) -> int:
         env = clients.load_env(ROOT / ".env")
         deps = real_deps(env)
         if args.watch:
-            watch(env, deps)
+            server = make_page_server(deps.save, ROOT / "web", args.port)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            log.info("page: http://127.0.0.1:%d", server.server_address[1])
+            try:
+                watch(env, deps)
+            finally:
+                server.shutdown()
             return 0
         if args.steer is None:
             row = run(args.idea, deps)

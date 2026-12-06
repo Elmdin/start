@@ -9,6 +9,6 @@ create table start_rows (
   spec jsonb not null
 );
 alter table start_rows enable row level security;
-grant select, insert on public.start_rows to anon;
+-- Read-only for the public key; the worker writes with the secret key (bypasses RLS).
+grant select on public.start_rows to anon;
 create policy "anon read" on public.start_rows for select to anon using (true);
-create policy "anon insert" on public.start_rows for insert to anon with check (true);

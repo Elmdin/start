@@ -97,8 +97,8 @@ and the decision queue. We have not used those products, so we do not claim they
 - **Chosen today: reuse.** The new table loses on setup: it needs a manual run in the Supabase SQL
   editor during the build window. The existing table is already there and its URL and key were
   verified working at about 3:15 PM.
-- Cost: two projects share one table and must filter on `spec.kind`; anon insert is open, so the
-  page must treat every row as untrusted. The dedicated table SQL is in `supabase/schema.sql`
+- Cost: two projects share one table and must filter on `spec.kind`; the public key is read-only and
+  every write goes through the worker with the secret key, but the page still treats rows as untrusted. The dedicated table SQL is in `supabase/schema.sql`
   for later.
 
 ## Demo script (2 minutes)

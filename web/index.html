@@ -252,12 +252,14 @@
     state.timer = setInterval(load, POLL_MS);
   }
 
+  // Writes go to the local worker (python3 -m agent.worker --watch), which saves them with a
+  // server-only key. The page's public key can read the feed but cannot insert rows.
   function postRow(body, what) {
     var cfg = config();
     if (!cfg || !state.online) return Promise.reject(new Error('Not connected to the feed, so this cannot be sent.'));
-    return fetch(cfg.url + TABLE, {
+    return fetch('api/rows', {
       method: 'POST',
-      headers: headers(cfg, { 'Content-Type': 'application/json', Prefer: 'return=representation' }),
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     }).then(function (res) {
       if (!res.ok) throw new Error('Could not ' + what + ' (HTTP ' + res.status + ').');
