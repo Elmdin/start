@@ -34,7 +34,7 @@ It drafts and lists. It does not file, pay, send, sign, or give legal advice.
 ## Stack
 - Agent37 Cloud APIs: the unattended research worker (required by the hackathon)
 - OpenAI: structured output for the packet
-- Supabase: stores packets, decisions and requests; the web page reads and writes the feed
+- Supabase: stores packets, decisions and requests; the web page reads the feed and writes through the worker
 - Monid: live web search (regulations, investors, competitors) handed to the agent as leads
 
 ## Layout
@@ -57,9 +57,10 @@ python3 -m agent.worker "your idea"  # one packet from the terminal
 python3 -m agent.worker --steer 7    # rework packet 7 around the decisions saved on the page
 
 # No-terminal mode: leave the agent watching, do everything on the page
-python3 -m agent.worker --watch
-python3 -m http.server 8737 --bind 127.0.0.1 --directory web   # then open http://127.0.0.1:8737
+python3 -m agent.worker --watch     # serves the page too: open http://127.0.0.1:8737
 ```
-`web/config.js` (Supabase URL and anon key for the page) is written by the worker and is not
-committed. Optional live search: `npm install --prefix .tools @monid-ai/cli`, then
+`web/config.js` (Supabase URL and the read-only anon key for the page) is written by the worker
+and is not committed. The page reads the feed directly but sends ideas, steer requests and
+decisions to the worker (`POST /api/rows`), which checks them and saves them with
+`SUPABASE_SECRET_KEY`; the anon key cannot insert. Optional live search: `npm install --prefix .tools @monid-ai/cli`, then
 `.tools/node_modules/.bin/monid keys add --key <key> --label <name>`.
